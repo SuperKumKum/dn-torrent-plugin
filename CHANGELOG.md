@@ -7,6 +7,25 @@ leaving out empty ones: Upgrade notes, Added, Changed, Fixed, Removed.
 
 ## [Unreleased]
 
+Requires DroppedNeedle v3 (plugin API 2).
+
+### Upgrade notes
+
+- Search again for releases picked before this update. *Retry* on a task that
+  already failed with "no longer offered" keeps failing.
+- Releases blocked before this update may be offered again, because their
+  identifier has changed.
+
+### Fixed
+
+- A manually picked release no longer fails with "The release you picked is no
+  longer offered" when Prowlarr changes its download link between searches.
+  Search results now carry a stable reference instead of the link, and the
+  download uses the link from the latest search.
+- Works with the plugin helper on DroppedNeedle's current `main`, which removed
+  status fields the plugin still set, so health checks and polling failed.
+  v3.4.0 and v3.5.0 keep working.
+
 ## [1.0.1] - 2026-12-09
 
 Requires DroppedNeedle v3 (plugin API 2).

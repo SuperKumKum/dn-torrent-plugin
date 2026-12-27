@@ -34,8 +34,8 @@ from droppedneedle_plugin import (
 )
 
 SOURCE = "plugin:prowlarr-qbittorrent"
-# Indexer API keys embedded in grab links are replaced by this marker in the stored
-# payload (search candidates are returned to browsers) and restored at enqueue.
+# Indexer API keys embedded in grab links are replaced by this marker while the plugin
+# remembers the links, and restored at enqueue.
 _KEY_PLACEHOLDER = "DROPPEDNEEDLE_INDEXER_KEY"
 # What a request through ``ctx.http`` raises when it never gets an answer: urllib's
 # URLError, timeouts and resets are OSErrors; a garbled answer is an HTTPException.
@@ -425,6 +425,8 @@ _ADD_CORRELATE_DELAY = 1.0
 # Staging copies that fail this many polls in a row give the download up as a local
 # problem (full disk, unwritable folder) instead of retrying forever.
 _STAGING_ATTEMPTS = 3
+# How many releases' grab links are remembered between a search and its enqueue.
+_MAX_LINKS = 2000
 
 
 class QbittorrentDownloadClient:
@@ -454,12 +456,10 @@ class QbittorrentDownloadClient:
         if not _supports_api_key(version):
             return ServiceStatus(
                 status="error",
-                version=version or None,
                 message="qBittorrent 5.2 or newer is required for API-key authentication",
             )
         return ServiceStatus(
             status="ok",
-            version=version or None,
             message=f"qBittorrent {version}" if version else "qBittorrent",
         )
 
@@ -628,57 +628,37 @@ def _map_status(info: QbtTorrentInfo) -> DownloadTaskStatus:
     state = info.state.lower()
     bytes_total = info.size
     bytes_downloaded = min(info.downloaded, bytes_total) if bytes_total else info.downloaded
-    percent = round(info.progress * 100.0, 1)
     if state in _FAILED_STATES:
         return DownloadTaskStatus(
-            task_id="",
             status="failed",
             error="qBittorrent reported an error for this torrent",
-            bytes_total=bytes_total,
-            matched_transfers=1,
         )
     if (info.progress >= 1.0 or state in _SEEDING_STATES) and state not in _CHECKING_STATES:
         # Download done - seeding continues in qBittorrent but the lifecycle here is over.
         return DownloadTaskStatus(
-            task_id="",
             status="completed",
             files_total=1,
             files_completed=1,
-            bytes_total=bytes_total,
             bytes_downloaded=bytes_total,
-            progress_percent=100.0,
-            matched_transfers=1,
         )
     if state in _CHECKING_STATES:
         return DownloadTaskStatus(
-            task_id="",
             status="processing",
             files_total=1,
-            bytes_total=bytes_total,
             bytes_downloaded=bytes_downloaded,
-            progress_percent=percent,
-            matched_transfers=1,
         )
     if state in _ACTIVE_STATES:
         return DownloadTaskStatus(
-            task_id="",
             status="downloading",
             files_total=1,
-            bytes_total=bytes_total,
             bytes_downloaded=bytes_downloaded,
-            progress_percent=percent,
             has_active_transfer=True,
-            matched_transfers=1,
         )
     # metaDL / stalled / queued / paused / allocating / unknown: waiting, 0-byte states.
     return DownloadTaskStatus(
-        task_id="",
         status="queued",
         files_total=1,
-        bytes_total=bytes_total,
         bytes_downloaded=bytes_downloaded,
-        progress_percent=percent,
-        matched_transfers=1,
     )
 
 
@@ -702,6 +682,8 @@ class TorrentPlugin(QbittorrentDownloadClient):
         self._staging_failures = {}
         # (prowlarr_url, expiry, ids) of the enabled torrent indexers.
         self._indexer_ids = None
+        # Release reference -> its grab links from the latest search.
+        self._links = {}
         self._refresh()
 
     def _refresh(self):
@@ -786,7 +768,6 @@ class TorrentPlugin(QbittorrentDownloadClient):
                 await self._prowlarr().system_status()
             return ServiceStatus(
                 status="ok",
-                version=status.version,
                 message="Torrent indexer, qBittorrent, and folders are ready",
             )
         except ConfigError as exc:
@@ -840,7 +821,11 @@ class TorrentPlugin(QbittorrentDownloadClient):
                 budget,
             )
         hits, errors = [], []
-        for task in done:
+        # In indexer order, not completion order: with equal seeders, the same copy of a
+        # release listed by several indexers must win every search.
+        for task in tasks:
+            if task not in done:
+                continue
             exc = task.exception()
             if exc is None:
                 hits.extend(task.result())
@@ -896,6 +881,7 @@ class TorrentPlugin(QbittorrentDownloadClient):
                 hits = await self._prowlarr_search(client, query, timeout)
                 rows = [
                     {
+                        "indexer_id": r.indexer_id,
                         "title": r.title,
                         "size": r.size,
                         "seeders": r.seeders,
@@ -920,19 +906,12 @@ class TorrentPlugin(QbittorrentDownloadClient):
             if not download and not magnet:
                 continue
             download = download.replace(secret, _KEY_PLACEHOLDER) if secret else download
-            payload = json.dumps(
-                {
-                    "download_url": download,
-                    "magnet_url": magnet,
-                    "info_hash": row.get("info_hash", ""),
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            )
+            ref = _release_ref(row)
             identity = row.get("info_hash", "").lower() or magnet or download
-            if identity in seen:
+            if identity in seen or ref in seen:
                 continue
-            seen.add(identity)
+            seen.update((identity, ref))
+            self._remember_links(ref, download, magnet)
             score = self.ctx.scoring.album_match(artist, title, row["title"])
             # Unknown seeder counts require manual selection with the default host thresholds.
             if row["seeders"] is None:
@@ -945,11 +924,18 @@ class TorrentPlugin(QbittorrentDownloadClient):
                         size_bytes=max(0, row["size"]),
                         score=score,
                         quality_tier=_quality(row["title"], row.get("categories", [])),
-                        payload=payload,
+                        payload=json.dumps({"ref": ref}, separators=(",", ":")),
                     ),
                 )
             )
         return results
+
+    def _remember_links(self, ref, download, magnet):
+        """Keep a release's latest grab links, dropping the oldest past the limit."""
+        self._links.pop(ref, None)
+        self._links[ref] = {"download_url": download, "magnet_url": magnet}
+        while len(self._links) > _MAX_LINKS:
+            self._links.pop(next(iter(self._links)))
 
     async def _torznab(self, query, timeout, *, caps=False):
         from xml.etree import ElementTree as ET
@@ -1023,6 +1009,12 @@ class TorrentPlugin(QbittorrentDownloadClient):
             payload = json.loads(request.payload)
             if not isinstance(payload, dict):
                 raise TypeError("Invalid torrent payload")
+            expired = False
+            if "ref" in payload:
+                links = self._links.get(payload["ref"])
+                expired = links is None
+                payload = dict(links or {})
+                request = dataclasses.replace(request, payload=json.dumps(payload))
             for key in ("download_url", "magnet_url"):
                 value = payload.get(key, "")
                 if not isinstance(value, str) or any(c in value for c in "\r\n"):
@@ -1046,6 +1038,12 @@ class TorrentPlugin(QbittorrentDownloadClient):
             raise DownloadFailure(str(exc), fault="source") from exc
         try:
             async with self._locks.setdefault("enqueue:" + tag, asyncio.Lock()):
+                if expired:
+                    # The plugin restarted since the search: only a torrent already
+                    # added for this task can still be used.
+                    if await self._recover(tag) is not None:
+                        return self._handle(tag)
+                    raise DownloadFailure("Grab link expired; search again", fault="source")
                 return await super().enqueue(request)
         except QbittorrentApiError as exc:
             raise DownloadFailure(str(exc), fault=exc.fault) from exc
@@ -1076,16 +1074,16 @@ class TorrentPlugin(QbittorrentDownloadClient):
             logger.warning("qbittorrent unavailable while polling %s: %s", handle.job_name, exc)
             last = self._last_status.get(handle.job_name)
             if last is None:
-                return DownloadTaskStatus(task_id="", status="queued", matched_transfers=1)
+                return DownloadTaskStatus(status="queued")
             return dataclasses.replace(last, has_active_transfer=False)
         if info is None:
             # Not visible yet (just-added) or removed out-of-band.
-            return DownloadTaskStatus(task_id="", status="queued", matched_transfers=0)
+            return DownloadTaskStatus(status="queued")
         status = _map_status(info)
         if status.status == "completed":
             self._last_status.pop(handle.job_name, None)
             return await self._staging_status(job, info, status)
-        if status.status in ("queued", "downloading", "processing") and status.matched_transfers:
+        if status.status in ("queued", "downloading", "processing"):
             self._last_status.pop(handle.job_name, None)
             self._last_status[handle.job_name] = status
             while len(self._last_status) > 2000:
@@ -1107,11 +1105,8 @@ class TorrentPlugin(QbittorrentDownloadClient):
             sources = await asyncio.to_thread(self._enumerate_audio, self._local_path(info))
             if not sources:
                 return DownloadTaskStatus(
-                    task_id="",
                     status="failed",
                     error="The finished torrent holds no audio files",
-                    bytes_total=finished.bytes_total,
-                    matched_transfers=1,
                 )
             task = asyncio.create_task(self._run_staging(job, sources))
             self._staging[key] = task
@@ -1213,7 +1208,6 @@ class TorrentPlugin(QbittorrentDownloadClient):
         if staged is not None:
             return DownloadMaterialization(
                 state="completed",
-                mount_root=str(self._stage),
                 file_paths=[str(path) for path in staged],
                 mount_healthy=healthy,
             )
@@ -1224,9 +1218,7 @@ class TorrentPlugin(QbittorrentDownloadClient):
             state = "failed"
         else:
             state = "active"
-        return DownloadMaterialization(
-            state=state, mount_root=str(self._stage), mount_healthy=healthy
-        )
+        return DownloadMaterialization(state=state, mount_healthy=healthy)
 
     async def _folders_healthy(self):
         if not await self.downloads_mount_healthy():
@@ -1243,15 +1235,24 @@ class TorrentPlugin(QbittorrentDownloadClient):
         return result
 
 
+def _release_ref(row):
+    """A release's identity across searches. The host compares payloads exactly, so
+    nothing that can change between two searches (links, seeders, dates) goes in."""
+    parts = [
+        row.get("indexer_id", 0),
+        row["title"],
+        row["size"],
+        row.get("info_hash", "").lower(),
+    ]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
 def _staged_status(staged):
     return DownloadTaskStatus(
-        task_id="",
         status="completed",
         files_total=len(staged),
         files_completed=len(staged),
-        progress_percent=100.0,
         succeeded_filenames=[path.name for path in staged],
-        matched_transfers=1,
     )
 
 

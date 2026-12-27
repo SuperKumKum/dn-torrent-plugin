@@ -178,6 +178,11 @@ def setup(tmp_path):
     return factory, wire, settings
 
 
+def _pick(result, task_id="test"):
+    """The enqueue request the host sends for a search result."""
+    return p.EnqueueRequest(task_id=task_id, source=p.SOURCE, payload=result.plugin.payload)
+
+
 def _magnet(task_id="test", job_name=None):
     return p.EnqueueRequest(
         task_id=task_id,
@@ -495,10 +500,12 @@ async def test_direct_torznab(setup):
     <title>Artist - Album FLAC</title><enclosure url="/download/abc" length="1234"/>
     <torznab:attr name="seeders" value="5"/><torznab:attr name="category" value="3040"/>
     </item></channel></rss>"""
-    results = await factory().search_album("Artist", "Album")
+    instance = factory()
+    results = await instance.search_album("Artist", "Album")
     assert len(results) == 1
     assert results[0].plugin.size_bytes == 1234
-    assert json.loads(results[0].plugin.payload)["download_url"] == "http://torznab/download/abc"
+    await instance.enqueue(_pick(results[0]))
+    assert wire.added_urls == ["http://torznab/download/abc"]
 
 
 @pytest.mark.parametrize(
@@ -721,7 +728,6 @@ async def test_qbittorrent_outage_does_not_fail_polling(setup, monkeypatch):
     assert during.status == "downloading"
     assert during.bytes_downloaded == before.bytes_downloaded
     assert not during.has_active_transfer
-    assert during.matched_transfers == 1
     wire.qbt_down = False
     assert (await instance.get_status(handle)).has_active_transfer
 
@@ -750,13 +756,8 @@ async def test_prowlarr_proxied_magnet_becomes_download_url(setup):
     wire.search_rows[0].update(downloadUrl="", magnetUrl=proxied)
     instance = factory()
     results = await instance.search_album("Artist", "Album")
-    payload = json.loads(results[0].plugin.payload)
-    assert payload["download_url"] == proxied
-    assert payload["magnet_url"] == ""
-    await instance.enqueue(
-        p.EnqueueRequest(task_id="test", source=p.SOURCE, payload=results[0].plugin.payload)
-    )
-    assert wire.adds == 1
+    await instance.enqueue(_pick(results[0]))
+    assert wire.added_urls == [proxied]
 
 
 async def test_staged_files_survive_torrent_removal(setup):
@@ -793,6 +794,89 @@ async def test_indexer_key_not_sent_to_foreign_host(setup):
         await factory().enqueue(p.EnqueueRequest(task_id="test", source=p.SOURCE, payload=payload))
     assert failure.value.fault == "source"
     assert wire.adds == 0
+
+
+async def test_picked_release_survives_a_new_search(setup):
+    factory, wire, _ = setup
+    instance = factory()
+    payloads = []
+    for link in ("first", "second"):
+        # Prowlarr encrypts the link anew for every search.
+        wire.search_rows[0].update(downloadUrl=f"/1/download?apikey=prowlarr-key&link={link}")
+        results = await instance.search_album("Artist", "Album")
+        payloads.append(results[0].plugin.payload)
+    assert payloads[0] == payloads[1]
+    await instance.enqueue(_pick(results[0]))
+    assert wire.added_urls == ["http://prowlarr/1/download?apikey=prowlarr-key&link=second"]
+
+
+async def test_different_releases_have_different_payloads(setup):
+    factory, wire, _ = setup
+    instance = factory()
+    row = dict(wire.search_rows[0], indexerId=1, infoHash="")
+    variants = [
+        row,
+        dict(row, title="Artist - Album MP3 320"),
+        dict(row, size=2000),
+        dict(row, indexerId=2),
+        dict(row, infoHash="def"),
+    ]
+    payloads = set()
+    for variant in variants:
+        wire.search_rows = [variant]
+        (result,) = await instance.search_album("Artist", "Album")
+        payloads.add(result.plugin.payload)
+    assert len(payloads) == len(variants)
+
+
+async def test_same_release_on_two_indexers_keeps_its_payload(setup, monkeypatch):
+    factory, wire, _ = setup
+    _indexer_wire(wire)
+    for rows in wire.indexer_rows.values():
+        rows[0].update(infoHash="same", seeders=5)
+    for index, rows in wire.indexer_rows.items():
+        rows[0]["indexerId"] = index
+    wait = asyncio.wait
+    payloads = set()
+    for reverse in (False, True):
+
+        async def ordered(tasks, reverse=reverse, **kwargs):
+            done, pending = await wait(tasks, **kwargs)
+            return sorted(done, key=list(tasks).index, reverse=reverse), pending
+
+        monkeypatch.setattr(p.asyncio, "wait", ordered)
+        (result,) = await factory().search_album("Artist", "Album")
+        payloads.add(result.plugin.payload)
+    assert len(payloads) == 1
+
+
+async def test_payload_never_holds_a_link(setup):
+    factory, wire, settings = setup
+    settings["search_backend"] = ""
+    wire.search_rows[0].update(downloadUrl="/1/download?apikey=prowlarr-key&link=abc")
+    results = await factory().search_album("Artist", "Album")
+    assert set(json.loads(results[0].plugin.payload)) == {"ref"}
+    assert "prowlarr" not in results[0].plugin.payload
+
+
+async def test_unknown_reference_asks_for_a_new_search(setup):
+    factory, wire, _ = setup
+    results = await factory().search_album("Artist", "Album")
+    with pytest.raises(sdk.DownloadFailure, match="search again") as failure:
+        await factory().enqueue(_pick(results[0]))  # restarted since the search
+    assert failure.value.fault == "source"
+    assert wire.adds == 0
+
+
+async def test_remembered_links_are_bounded(setup, monkeypatch):
+    factory, wire, _ = setup
+    monkeypatch.setattr(p, "_MAX_LINKS", 2)
+    row = wire.search_rows[0]
+    wire.search_rows = [dict(row, title=f"Artist - Album {i}", infoHash=f"h{i}") for i in range(3)]
+    instance = factory()
+    results = await instance.search_album("Artist", "Album")
+    refs = [json.loads(r.plugin.payload)["ref"] for r in results]
+    assert list(instance._links) == refs[1:]
 
 
 def test_copy_file_preserves_bytes(tmp_path):

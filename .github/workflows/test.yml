@@ -9,17 +9,25 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # v3.4.0 (v3.5.0 ships the same helper), then main as of 2026-12-27,
+        # which dropped several helper fields.
+        upstream:
+          - 0191ade4f938cbad810f982692f5cf65b551e182
+          - 2ff1dd9ead78ace121d5c9064404da9b78a3eb9b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Only sdk/python/droppedneedle_plugin.py is used: the helper the server
-      # puts on a plugin's import path. v3.4.0.
+      # puts on a plugin's import path.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           repository: DroppedNeedle/DroppedNeedle
-          ref: 0191ade4f938cbad810f982692f5cf65b551e182
+          ref: ${{ matrix.upstream }}
           path: upstream
           sparse-checkout: sdk/python
       # The DroppedNeedle image ships Python 3.11.

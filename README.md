@@ -2,13 +2,13 @@
 
 Prowlarr or Torznab search and qBittorrent downloads for **unmodified DroppedNeedle v3**, using plugin API 2. It began as the torrent integration of [alphyriver/DroppedNeedle](https://github.com/alphyriver/DroppedNeedle), so torrent downloads no longer need a fork of the application.
 
-Status: 39 tests pass against the plugin helper from upstream **v3.4.0** (`0191ade4`), on Python 3.11 (what the image ships) and 3.14. A disposable v3.4.0 server accepted the manifest and started the plugin with both capabilities active; it refuses the 0.x (API 1) manifest. A real download and library import has not been run yet.
+Status: 51 tests pass against the plugin helper from upstream **v3.4.0** (`0191ade4`; v3.5.0 ships the same one) and from `main` as of 2026-12-27 (`2ff1dd9e`), on Python 3.11 (what the image ships) and 3.14. A disposable v3.4.0 server accepted the manifest and started the plugin with both capabilities active; it refuses the 0.x (API 1) manifest. A real download and library import has not been run yet.
 
 Version 1.0.0 needs DroppedNeedle v3. For DroppedNeedle v2.13 to v2.15, use version 0.2.0 (API 1).
 
 ## Requirements
 
-- DroppedNeedle v3 (tested with v3.4.0). The plugin runs as its own process and uses only the Python standard library plus the `droppedneedle_plugin` helper the server ships.
+- DroppedNeedle v3 (helper tested from v3.4.0 to `main` as of 2026-12-27). The plugin runs as its own process and uses only the Python standard library plus the `droppedneedle_plugin` helper the server ships.
 - qBittorrent 5.2+ with a Web API bearer key. Username/password login is not implemented.
 - Your Prowlarr instance, or one direct Torznab feed. Prowlarr can combine several feeds into one.
 - A persistent `/app/plugins` volume, a readable torrent downloads mount, and a **separate, dedicated, writable staging directory**. Leave room for one extra copy of each release while it imports. Copies use `copy_file_range`, so on btrfs/XFS, with staging on the same filesystem, they are reflinks that share blocks.
@@ -47,7 +47,7 @@ Downloads that were still running in v2 do not carry over: v3 starts with an emp
 
 ## Behavior
 
-- Filters Prowlarr results to torrents; drops zero-seeder releases and the audio-video category 3020. Removes duplicates by reported info hash, otherwise by magnet or download URL. Proxied magnet links (Prowlarr/Jackett return `magnetUrl` as an HTTP redirect) are sent as download URLs.
+- Filters Prowlarr results to torrents; drops zero-seeder releases and the audio-video category 3020. Removes duplicates by reported info hash, otherwise by magnet or download URL, and by indexer, title, size and info hash together. Proxied magnet links (Prowlarr/Jackett return `magnetUrl` as an HTTP redirect) are sent as download URLs.
 - Scores titles with the host's word-overlap helper; the host applies its own quality and threshold policy on top. Lossless and MP3 320/256/192 in the title become host quality tiers. A missing seeder count caps the score at 0.69, just under the host's default 0.70 auto-accept line.
 - Downloads whole releases, including for single-track requests; the host picks and imports the tracks it needs.
 - Finds its torrents again by persistent qBittorrent task tag and category, after a restart or an ambiguous add response. It never adopts or deletes a torrent it did not add.
@@ -56,7 +56,8 @@ Downloads that were still running in v2 do not carry over: v3 starts with an emp
 - Cancel/discard deletes **incomplete, task-tagged torrents** and their partial data. Completed torrents are kept. Discarding a task also removes its staging folder.
 - Failures say whose fault they were (`DownloadFailure`). Settings problems, qBittorrent outages and a rejected qBittorrent key are `local`. A torrent qBittorrent rejects, or a payload the plugin cannot use, is `source`.
 - A qBittorrent outage while polling reports the last known progress with no active transfer instead of failing the task. The host's stall timeout stays the backstop.
-- Indexer API keys inside grab links are replaced with a placeholder in the stored search payload, because candidates are sent to browsers. They are put back at enqueue, and only for the configured Prowlarr/Torznab origin.
+- Search payloads hold only a reference computed from the indexer, title, size and info hash, never a link or an API key, because candidates are sent to browsers. The same release keeps the same reference between searches, so a manual pick still matches when Prowlarr changes its link.
+- Grab links stay in the plugin's memory (the latest 2000 releases), with indexer API keys replaced by a placeholder. Keys are put back at enqueue, and only for the configured Prowlarr/Torznab origin. If the plugin restarted since the search, enqueue reuses the task's torrent if it was already added, otherwise it asks for a new search.
 - Torznab responses over 8 MiB are rejected, as is XML with DTD or entity declarations. The host's HTTP helper reads the whole body and follows redirects, so the size limit applies after reading.
 
 Keep the category save path and plugin paths stable while tasks are active.
@@ -71,7 +72,7 @@ python -m ruff format --check .
 
 `DROPPEDNEEDLE_SOURCE` is a v3 checkout. Only `sdk/python/droppedneedle_plugin.py` is used. The tests use fake qBittorrent/Prowlarr/Torznab answers and real files in temporary folders. They cover restart recovery, background staging, concurrent enqueue, ambiguous add failures, failure faults, search filtering, Torznab XML limits, path confinement as the host checks it, staging failure, and seeding preservation. One test also runs the plugin as a real process and talks the JSON-RPC protocol to it, as the server does. None of this replaces a real download and library import.
 
-CI (`.github/workflows/test.yml`) runs the tests and ruff on Python 3.11 against upstream v3.4.0 for every pull request and push to `main`.
+CI (`.github/workflows/test.yml`) runs the tests and ruff on Python 3.11 against upstream v3.4.0 and a pinned newer `main` for every pull request and push to `main`.
 
 ## Releasing
 
